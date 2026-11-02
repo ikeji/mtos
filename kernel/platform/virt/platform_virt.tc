@@ -60,3 +60,12 @@ export fn do_write(fd: i32, buf: u32, len: i32) -> i32 {
 export fn do_read(fd: i32, buf: u32, len: i32) -> i32 {
     return do_uart_read(buf, len);
 }
+
+// /dev/reboot backend stub (devfs.tc forward-declares reboot_backend).
+// qemu virt and the tn20k SoC have no reset controller the kernel
+// drives, so a write to /dev/reboot fails with -1 and /bin/reboot
+// reports "not supported". The real one is platform_pico2.tc (RP2350
+// bootrom reboot / BOOTSEL).
+export fn reboot_backend(mode: i32) -> i32 {
+    return -1;
+}

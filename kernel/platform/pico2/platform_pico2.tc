@@ -67,3 +67,62 @@ export fn do_write(fd: i32, buf: u32, len: i32) -> i32 {
 export fn do_read(fd: i32, buf: u32, len: i32) -> i32 {
     return do_uart_read(buf, len);
 }
+
+// ===== /dev/reboot backend: RP2350 bootrom `reboot` ('RB') =====
+// devfs.tc forward-declares reboot_backend(mode) and routes a write of
+// "bootsel" / "normal" to /dev/reboot here (userland: /bin/reboot).
+//   mode 1 = reboot into the USB bootloader (BOOTSEL): the board comes
+//            back as the RP2350 mass-storage drive, so a new UF2 can be
+//            dropped on it without holding the BOOTSEL button or using
+//            the Debug Probe.
+//   mode 0 = plain reset (same as a power cycle).
+//
+// The bootrom API is reached through the RISC-V well-known pointer: a
+// u16 at 0x7dfa (BOOTROM_ENTRY_OFFSET 0x7dfc - 2, pico-sdk
+// boot/bootrom_constants.h) holds the address of
+// rom_table_lookup_entry(code, mask). ROM_FUNC_REBOOT = 'R' | 'B' << 8,
+// mask RT_FLAG_FUNC_RISCV. The function found is
+//   int rom_reboot(flags, delay_ms, p0, p1)
+// with flags = REBOOT2_FLAG_REBOOT_TYPE_BOOTSEL (0x2, p0 = bootsel flags,
+// 0 keeps both the MSD and PICOBOOT interfaces, p1 = activity GPIO,
+// unused without BOOTSEL_FLAG_GPIO_PIN_SPECIFIED) or _NORMAL (0x0), both
+// | REBOOT2_FLAG_NO_RETURN_ON_SUCCESS (0x100). This mirrors pico-sdk's
+// rom_reset_usb_boot_extra(-1, 0, false). The indirect calls go through
+// trap_common.s's call2 / call4 trampolines (docs/task/function_pointers.md).
+// fatfs already closes its SD burst after every write, so nothing needs
+// flushing first. Returns -1 only when the bootrom cannot be used
+// (magic missing, lookup failed, or rom_reboot itself returned).
+const BOOTROM_MAGIC:        u32 = 0x10u32;    // "Mu" + version
+const BOOTROM_LOOKUP_ENTRY: u32 = 0x7dfau32;  // u16 -> rom_table_lookup_entry
+const ROM_FUNC_REBOOT:      u32 = 0x4252u32;  // 'R' | 'B' << 8
+const RT_FLAG_FUNC_RISCV:   u32 = 0x1u32;
+const REBOOT2_TYPE_BOOTSEL: u32 = 0x2u32;
+const REBOOT2_NO_RETURN:    u32 = 0x100u32;
+const REBOOT2_DELAY_MS:     u32 = 10u32;
+
+fn call2(f: u32, a: u32, b: u32) -> u32;
+fn call4(f: u32, a: u32, b: u32, c: u32, d: u32) -> u32;
+fn csr_read_mie() -> u32;
+fn csr_write_mie(val: u32) -> void;
+
+export fn reboot_backend(mode: i32) -> i32 {
+    if peek8(BOOTROM_MAGIC) != 'M' as u8 { return -1; }
+    if peek8(BOOTROM_MAGIC + 1u32) != 'u' as u8 { return -1; }
+    var lookup: u32 = (peek8(BOOTROM_LOOKUP_ENTRY) as u32)
+                    | ((peek8(BOOTROM_LOOKUP_ENTRY + 1u32) as u32) << 8u32);
+    if lookup == 0u32 { return -1; }
+    // Keep the scheduler tick out of the bootrom call.
+    var saved_mie: u32 = csr_read_mie();
+    csr_write_mie(0u32);
+    var f: u32 = call2(lookup, ROM_FUNC_REBOOT, RT_FLAG_FUNC_RISCV);
+    if f == 0u32 {
+        csr_write_mie(saved_mie);
+        return -1;
+    }
+    var flags: u32 = REBOOT2_NO_RETURN;
+    if mode == 1 { flags = flags | REBOOT2_TYPE_BOOTSEL; }
+    call4(f, flags, REBOOT2_DELAY_MS, 0u32, 0u32);
+    // Only reached when the bootrom refused the request.
+    csr_write_mie(saved_mie);
+    return -1;
+}

@@ -172,6 +172,7 @@ TASK_ARENA_<name> / TASK_STACK_<name>) を置く。
 | `uptime/` | 起動からの秒数 (sys_uptime_us ecall 270) |
 | `date/` | RTC の表示 / 設定 (`date` で `/dev/rtc` を表示、`date YYYY-MM-DD HH:MM:SS` で月末・閏年まで検証してから `/dev/rtc` に書き設定) |
 | `df/` | マウント中 FS (`/proc/diskinfo` を整形) |
+| `reboot/` | 再起動 (`reboot` でリセット、`reboot bootsel` / `-b` で RP2350 の USB 書き込み (BOOTSEL) モードに入る。`/dev/reboot` に語を書くだけで、virt / tn20k では not supported) |
 
 **アプリ系**:
 
@@ -273,7 +274,7 @@ kernel/
 | `mtfs.tc` | MyTinyFS read-only ドライバ |
 | `procfs.tc` | /proc 仮想 FS (/proc/tasks, /proc/meminfo, ..., /proc/self/cmdline, 読み書き可能な /proc/self/env/<KEY> — docs/task/proc_env.md) |
 | `fatfs.tc` | FAT12/16/32 ドライバ (VFAT LFN + サブディレクトリ) |
-| `devfs.tc` | /dev デバイス FS |
+| `devfs.tc` | /dev デバイス FS (uart / rtc / fb / kbd / touch / reboot) |
 | `loader.tc` | task binary 読み込み + K3 案 C 8 byte header 解析 |
 | `rtc.tc` | プラットフォーム独立 RTC (epoch ↔ 年月日 変換) |
 | `trap_common.s` | trap entry/exit + ecall dispatch |
@@ -288,6 +289,7 @@ kernel/
 | `block_virtio.tc` | virtio-mmio (legacy v1) ブロックデバイスドライバ |
 | `block_fat_stub.tc` | FAT block stub (2nd device 無し platform 用。virt の FAT 実体は block_virtio.tc の fat_block_* に統合済) |
 | `dev_backend_virt.tc` | qemu virt 用 /dev/fb (UART dump) + /dev/kbd (UART RX) |
+| `platform_virt.tc` | virt / tn20k 共通 UART helper + `reboot_backend` stub (-1) |
 
 ### pico2 platform (`kernel/platform/pico2/`)
 

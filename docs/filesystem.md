@@ -315,6 +315,11 @@ Version を実測してから決める。
 |---|---|
 | `/dev/uart0` | UART シリアル。`read` で入力、`write` で出力 |
 | `/dev/null` | 読むと EOF、書くと捨てる |
+| `/dev/rtc` | RTC。`read` で `YYYY-MM-DD HH:MM:SS`、`write` + close で設定 |
+| `/dev/fb` | フレームバッファ (framed blit を `write`) |
+| `/dev/kbd` | キーボード (`read` でキー列) |
+| `/dev/touch` | タッチパネル (`read` で 8 B サンプル) |
+| `/dev/reboot` | `bootsel` を `write` すると RP2350 の USB 書き込みモードで再起動、`normal` で通常リセット。pico2 の bootrom `reboot` API を呼ぶ。virt / tn20k は -1 (`/bin/reboot` が「not supported」と表示) |
 
 標準入出力（fd 0, 1, 2）は起動時に `/dev/uart0` に紐付けられる。
 

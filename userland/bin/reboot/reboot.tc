@@ -1,0 +1,67 @@
+// reboot.tc — reset the board, or reboot into the USB bootloader.
+//
+//   reboot            plain reset (same as a power cycle)
+//   reboot bootsel    reboot into BOOTSEL mode: the RP2350 bootrom brings
+//   reboot -b         the board up as a USB mass-storage drive, so a new
+//                     kernel UF2 can be copied onto it without holding the
+//                     BOOTSEL button or using the Debug Probe
+//
+// Both just write a word to /dev/reboot (kernel/src/devfs.tc), which
+// hands it to the platform's reboot_backend: the RP2350 bootrom `reboot`
+// API on pico2 (kernel/platform/pico2/platform_pico2.tc). qemu virt and
+// tn20k have no backend, the write fails and this prints "not
+// supported". On success the write never returns.
+
+import "../../lib/libtc/libtc.tc";
+
+const REBOOT_PATH: StringLiteral = "/dev/reboot";
+
+fn usage() -> i32 {
+    eputs("usage: reboot [bootsel|-b]\n");
+    return 1;
+}
+
+fn str_is(s: String, lit: StringLiteral) -> bool {
+    var n: i32 = len(lit);
+    if len(s) != n { return false; }
+    var i: i32 = 0;
+    while i < n {
+        if get(s, i) != get(lit, i) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Open /dev/reboot write-only and hand it the word. Returns only on
+// failure (the kernel reboots on success).
+fn request(word: StringLiteral) -> i32 {
+    var fd: i32 = do_openat(0, REBOOT_PATH, 1);
+    if fd < 0 {
+        eputs("reboot: cannot open /dev/reboot\n");
+        return 1;
+    }
+    var r: i32 = sys_write(fd, word);
+    do_close(fd);
+    if r < 0 {
+        eputs("reboot: not supported on this platform\n");
+        return 1;
+    }
+    return 0;
+}
+
+fn main(argv: StringArray) -> i32 {
+    var nargs: i32 = len(argv);
+    if nargs > 2 { return usage(); }
+    if nargs == 1 {
+        puts("reboot: resetting\n");
+        return request("normal");
+    }
+    var a1: String = get(argv, 1);
+    if str_is(a1, "-h") { return usage(); }
+    if str_is(a1, "bootsel") || str_is(a1, "-b") {
+        puts("reboot: entering USB bootloader (BOOTSEL) mode\n");
+        return request("bootsel");
+    }
+    eputs("reboot: unknown argument\n");
+    return usage();
+}
