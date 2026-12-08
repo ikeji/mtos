@@ -1,21 +1,16 @@
-// kernel/block_sd.tc — SD card block backend for Pico 2 (2026-05-21 board).
+// kernel/block_sd.tc — SD card hardware SPI0 block backend for Pico 2
+// (2026-05-21 RP2350B board, jumper-wired to match SPI0 funcsel).
 //
-// The 2026-05-21 board wired SD signals across GP34-37, but in the order
-// MISO/CS/SCK/MOSI — which does NOT match RP2350's SPI0 hardware funcsel
-// pin layout on those pins (SPI0 is SCK/MOSI/MISO/CS at GP34/35/36/37).
-// So we drive the bus with software bit-bang via SIO instead of using
-// the PL022 SPI peripheral. Effective end-to-end throughput through
-// fatfs is ~49 KB/s read / ~32 KB/s write (2026-07-05 measurement,
-// docs/pico2_hardware.md) — the TC per-byte call overhead dominates,
-// not the wire clock.
+// Pins (SPI0 on GP34-36 via funcsel 1, manual CS on GP37 via funcsel 5):
+//   GP34 (silk I) = SPI0 SCK  (funcsel 1) → SD CLK
+//   GP35 (silk S) = SPI0 TX   (funcsel 1) → SD SDI (MOSI)
+//   GP36 (silk C) = SPI0 RX   (funcsel 1) → SD SDO (MISO, IE+PUE)
+//   GP37 (silk O) = SIO CS    (funcsel 5) → SD SCS (output, idle high)
 //
-// Pins (all funcsel 5 = SIOB_PROC, high-GPIO group):
-//   GP34 = MISO (input, IE+PUE)
-//   GP35 = CS   (output, idle high)
-//   GP36 = SCK  (output, idle low — SPI mode 0)
-//   GP37 = MOSI (output)
-//
-// Protocol: same CMD0 → CMD8 → ACMD41 → CMD58 init as the SPI0 path.
+// Init flow: CMD0 → CMD8 → ACMD41 → CMD59 → CMD58 (OCR → SDHC bit)
+// at 400 kHz, then bump SPI0 to 6 MHz (clk_peri 12 MHz / CPSR=2).
+// Data phase uses CMD17 (read) and CMD25 burst (write) with PL022
+// 8-byte FIFO pipelining (4 bytes in flight).
 
 // Drain the kernel UART RX ring from inside SD busy-waits. Without
 // this, fat_block_write spends ~10 ms in a single ecall with
@@ -26,34 +21,42 @@
 fn uart_rx_drain() -> void;
 
 // ----- MMIO -----
+const SD_RESETS_CLR:  u32 = 0x40023000u32;
+const SD_RESETS_DONE: u32 = 0x40020008u32;
 const SD_IO_BANK0:    u32 = 0x40028000u32;
-const SD_PADS_CLR:    u32 = 0x4003B000u32;  // PADS_BANK0 atomic CLR alias
 const SD_PADS_SET:    u32 = 0x4003A000u32;  // PADS_BANK0 atomic SET alias
+const SD_PADS_CLR:    u32 = 0x4003B000u32;  // PADS_BANK0 atomic CLR alias
 const SD_SIO:         u32 = 0xD0000000u32;
+const SD_SPI0:        u32 = 0x40080000u32;
+const SD_RESETS_SPI0: u32 = 0x00040000u32;  // RP2350 RESETS bit 18 = SPI0
 
-// High-GPIO SIO offsets (GP32-47).
-const SD_HI_IN:       u32 = 0x008u32;
+// PL022 SPI0 register offsets & status bits.
+const SD_SSPCR0:      u32 = 0x00u32;
+const SD_SSPCR1:      u32 = 0x04u32;
+const SD_SSPDR:       u32 = 0x08u32;
+const SD_SSPSR:       u32 = 0x0Cu32;
+const SD_SSPCPSR:     u32 = 0x10u32;
+const SD_SR_TNF:      u32 = 0x02u32;  // TX FIFO not full
+const SD_SR_RNE:      u32 = 0x04u32;  // RX FIFO not empty
+const SD_SR_BSY:      u32 = 0x10u32;  // SPI busy
+
+// High-GPIO SIO offsets (GP32-47) for manual CS on GP37.
 const SD_HI_OUT_SET:  u32 = 0x01Cu32;
 const SD_HI_OUT_CLR:  u32 = 0x024u32;
 const SD_HI_OE_SET:   u32 = 0x03Cu32;
-
-// Per-GPIO masks (n - 32).
-const SD_MISO_MASK:   u32 = 0x04u32;  // GP34
-const SD_CS_MASK:     u32 = 0x08u32;  // GP35
-const SD_SCK_MASK:    u32 = 0x10u32;  // GP36
-const SD_MOSI_MASK:   u32 = 0x20u32;  // GP37
+const SD_CS_MASK:     u32 = 0x20u32;  // GP37 = 1 << (37 - 32)
 
 // IO_BANK0 GPIO_CTRL offsets (= 4 + 8*n).
-const SD_CTRL_MISO:   u32 = 0x114u32;  // GP34
-const SD_CTRL_CS:     u32 = 0x11Cu32;  // GP35
-const SD_CTRL_SCK:    u32 = 0x124u32;  // GP36
-const SD_CTRL_MOSI:   u32 = 0x12Cu32;  // GP37
+const SD_CTRL_SCK:    u32 = 0x114u32;  // GP34 (SPI0 SCK)
+const SD_CTRL_MOSI:   u32 = 0x11Cu32;  // GP35 (SPI0 TX)
+const SD_CTRL_MISO:   u32 = 0x124u32;  // GP36 (SPI0 RX)
+const SD_CTRL_CS:     u32 = 0x12Cu32;  // GP37 (SIO CS)
 
 // PADS_BANK0 offsets (= 4 + 4*n).
-const SD_PAD_MISO:    u32 = 0x08Cu32;  // GP34
-const SD_PAD_CS:      u32 = 0x090u32;  // GP35
-const SD_PAD_SCK:     u32 = 0x094u32;  // GP36
-const SD_PAD_MOSI:    u32 = 0x098u32;  // GP37
+const SD_PAD_SCK:     u32 = 0x08Cu32;  // GP34
+const SD_PAD_MOSI:    u32 = 0x090u32;  // GP35
+const SD_PAD_MISO:    u32 = 0x094u32;  // GP36
+const SD_PAD_CS:      u32 = 0x098u32;  // GP37
 
 // ----- module state -----
 var g_sd_sdhc:        i32 = 0;     // 1 = SDHC, 0 = SDSC
@@ -61,44 +64,21 @@ var g_sd_inited:      i32 = 0;
 var g_sd_burst_open:  i32 = 0;     // CMD25 multi-block write in flight
 var g_sd_burst_next:  u32 = 0u32;  // next sector the open burst expects
 
-// ----- low level bit-bang -----
+// ----- low level SPI0 -----
 
 fn sd_cs_low()  -> void { poke32(SD_SIO + SD_HI_OUT_CLR, SD_CS_MASK); return; }
 fn sd_cs_high() -> void { poke32(SD_SIO + SD_HI_OUT_SET, SD_CS_MASK); return; }
 
-// Exchange one byte MSB-first, SPI mode 0 (CPOL=0, CPHA=0).
-//
-// The bit loop uses peek32/poke32 directly with the SIO addresses
-// hoisted into locals. The tidy sd_sck_high()-style wrappers cost a
-// full TC call + prologue each (~25 insns), which at 4 wrapper calls
-// per bit dominated the transfer time; peek32/poke32 themselves are
-// inlined by bc2asm so the direct form is a handful of insns per
-// pin op. Keep the wrappers for the cold paths (init, CS control).
+// Exchange one byte over hardware SPI0 (PL022), SPI mode 0.
 fn sd_spi_xfer(b: u8) -> u8 {
-    var out: u32 = b as u32;
-    var rx: u32 = 0u32;
-    var set_a: u32 = SD_SIO + SD_HI_OUT_SET;
-    var clr_a: u32 = SD_SIO + SD_HI_OUT_CLR;
-    var in_a:  u32 = SD_SIO + SD_HI_IN;
-    var mosi:  u32 = SD_MOSI_MASK;
-    var sck:   u32 = SD_SCK_MASK;
-    var miso:  u32 = SD_MISO_MASK;
-    var i: i32 = 0;
-    while i < 8 {
-        if (out & 0x80u32) == 0u32 { poke32(clr_a, mosi); } else { poke32(set_a, mosi); }
-        out = out << 1u32;
-        poke32(set_a, sck);
-        rx = rx << 1u32;
-        if (peek32(in_a) & miso) != 0u32 { rx = rx | 1u32; }
-        poke32(clr_a, sck);
-        i = i + 1;
-    }
-    // Drain UART RX every SPI byte. Any SD path (block_read /
-    // block_write / sd_busy_spin / fatfs FAT walk / cluster alloc)
-    // funnels through here, so a single drain hook covers them all
-    // — the K11 workaround applies to bit-bang too.
+    while (peek32(SD_SPI0 + SD_SSPSR) & SD_SR_TNF) == 0u32 { }
+    poke32(SD_SPI0 + SD_SSPDR, b as u32);
+    while (peek32(SD_SPI0 + SD_SSPSR) & SD_SR_RNE) == 0u32 { }
+    var v: u8 = peek32(SD_SPI0 + SD_SSPDR) as u8;
+    // Drain UART RX every SPI byte on command / busy-wait paths so the
+    // PL011 RX FIFO doesn't overflow during long M-mode SD ecalls (K11).
     uart_rx_drain();
-    return (rx & 0xFFu32) as u8;
+    return v;
 }
 
 fn sd_cs_high_clk() -> void { sd_cs_high(); sd_spi_xfer(0xFFu8); return; }
@@ -135,30 +115,42 @@ export fn fat_block_init() -> i32 {
     if g_sd_inited == 1 { return 0; }
     g_sd_burst_open = 0;
 
-    // 1. Pre-drive CS, MOSI high (idle) and SCK low.
-    poke32(SD_SIO + SD_HI_OUT_SET, SD_CS_MASK | SD_MOSI_MASK);
-    poke32(SD_SIO + SD_HI_OUT_CLR, SD_SCK_MASK);
+    // 1. Take SPI0 out of reset.
+    poke32(SD_RESETS_CLR, SD_RESETS_SPI0);
+    while (peek32(SD_RESETS_DONE) & SD_RESETS_SPI0) == 0u32 { }
 
-    // 2. Funcsel = 5 (SIOB_PROC) on all four pins.
-    poke32(SD_IO_BANK0 + SD_CTRL_MISO, 5u32);
+    // 2. Pre-drive CS (GP37) high before turning OE on.
+    poke32(SD_SIO + SD_HI_OUT_SET, SD_CS_MASK);
+
+    // 3. Funcsel: GP34/35/36 = 1 (SPI0), GP37 = 5 (SIOB_PROC manual CS).
+    poke32(SD_IO_BANK0 + SD_CTRL_SCK,  1u32);
+    poke32(SD_IO_BANK0 + SD_CTRL_MOSI, 1u32);
+    poke32(SD_IO_BANK0 + SD_CTRL_MISO, 1u32);
     poke32(SD_IO_BANK0 + SD_CTRL_CS,   5u32);
-    poke32(SD_IO_BANK0 + SD_CTRL_SCK,  5u32);
-    poke32(SD_IO_BANK0 + SD_CTRL_MOSI, 5u32);
 
-    // 3. Pads: clear ISO + PDE on all four (PDE resets to 1, so just
+    // 4. Pads: clear ISO + PDE on all four (PDE resets to 1, so just
     //    setting PUE on top of it would give both pulls — line floats
-    //    around mid-rail). Then IE + PUE on MISO so it idles high.
+    //    around mid-rail). Then IE + PUE on MISO (GP36) so it idles high.
     //    PADS_BANK0 GPn = base + 4 + 4*n. GP34 = 0x8C, …, GP37 = 0x98.
-    poke32(SD_PADS_CLR + SD_PAD_MISO, 0x104u32);  // ISO | PDE
-    poke32(SD_PADS_CLR + SD_PAD_CS,   0x104u32);
-    poke32(SD_PADS_CLR + SD_PAD_SCK,  0x104u32);
+    poke32(SD_PADS_CLR + SD_PAD_SCK,  0x104u32);  // ISO | PDE
     poke32(SD_PADS_CLR + SD_PAD_MOSI, 0x104u32);
+    poke32(SD_PADS_CLR + SD_PAD_MISO, 0x104u32);
+    poke32(SD_PADS_CLR + SD_PAD_CS,   0x104u32);
     poke32(SD_PADS_SET + SD_PAD_MISO, 0x48u32);   // IE | PUE
 
-    // 4. OE: CS, SCK, MOSI as outputs; MISO stays input.
-    poke32(SD_SIO + SD_HI_OE_SET, SD_CS_MASK | SD_SCK_MASK | SD_MOSI_MASK);
+    // 5. CS (GP37) as SIO output.
+    poke32(SD_SIO + SD_HI_OE_SET, SD_CS_MASK);
 
-    // 5. 80 init clocks with CS=H.
+    // 6. SPI0 @ 400 kHz init clock (clk_peri = 12 MHz / 30), 8-bit mode 0.
+    poke32(SD_SPI0 + SD_SSPCR1,  0u32);
+    poke32(SD_SPI0 + SD_SSPCPSR, 30u32);
+    poke32(SD_SPI0 + SD_SSPCR0,  0x07u32);
+    poke32(SD_SPI0 + SD_SSPCR1,  0x02u32);
+    while (peek32(SD_SPI0 + SD_SSPSR) & SD_SR_RNE) != 0u32 {
+        var drop: u32 = peek32(SD_SPI0 + SD_SSPDR);
+    }
+
+    // 7. 80 init clocks with CS=H.
     sd_cs_high();
     var ic: i32 = 0;
     while ic < 10 { sd_spi_xfer(0xFFu8); ic = ic + 1; }
@@ -246,18 +238,39 @@ export fn fat_block_init() -> i32 {
         if (o0 as u32 & 0x40u32) != 0u32 { g_sd_sdhc = 1; }
     }
 
+    // 10. Bump SPI0 clock: CPSR=2 → clk_peri / 2 = 6 MHz (XOSC 12 MHz).
+    while (peek32(SD_SPI0 + SD_SSPSR) & SD_SR_BSY) != 0u32 { }
+    poke32(SD_SPI0 + SD_SSPCR1,  0u32);
+    poke32(SD_SPI0 + SD_SSPCPSR, 2u32);
+    poke32(SD_SPI0 + SD_SSPCR1,  0x02u32);
+
     g_sd_inited = 1;
     return 0;
 }
 
 // Send one 512-byte block inside an open CMD25 burst: 0xFC data
-// token, payload, dummy CRC, data response, then wait out card busy.
+// token, payload (FIFO-pipelined, 4 bytes in flight), dummy CRC,
+// data response, then wait out card busy.
 fn sd_burst_block(buf: U8Array) -> i32 {
     sd_spi_xfer(0xFCu8);
-    var i: i32 = 0;
-    while i < 512 {
-        sd_spi_xfer(get(buf, i));
-        i = i + 1;
+    var sr_a: u32 = SD_SPI0 + SD_SSPSR;
+    var dr_a: u32 = SD_SPI0 + SD_SSPDR;
+    var tx: i32 = 0;
+    var rx: i32 = 0;
+    while rx < 512 {
+        if tx < 512 {
+            if (tx - rx) < 4 {
+                if (peek32(sr_a) & SD_SR_TNF) != 0u32 {
+                    poke32(dr_a, get(buf, tx) as u32);
+                    tx = tx + 1;
+                }
+            }
+        }
+        if (peek32(sr_a) & SD_SR_RNE) != 0u32 {
+            var drop: u32 = peek32(dr_a);
+            rx = rx + 1;
+            if (rx as u32 & 0x3Fu32) == 0u32 { uart_rx_drain(); }
+        }
     }
     sd_spi_xfer(0xFFu8);  // CRC dummy
     sd_spi_xfer(0xFFu8);
@@ -315,10 +328,24 @@ export fn fat_block_read(sector: u32, buf: U8Array) -> i32 {
     }
     if tok != 0xFEu8 { sd_cs_high_clk(); return -1; }
 
-    var i: i32 = 0;
-    while i < 512 {
-        set(buf, i, sd_spi_xfer(0xFFu8));
-        i = i + 1;
+    var sr_a: u32 = SD_SPI0 + SD_SSPSR;
+    var dr_a: u32 = SD_SPI0 + SD_SSPDR;
+    var tx: i32 = 0;
+    var rx: i32 = 0;
+    while rx < 512 {
+        if tx < 512 {
+            if (tx - rx) < 4 {
+                if (peek32(sr_a) & SD_SR_TNF) != 0u32 {
+                    poke32(dr_a, 0xFFu32);
+                    tx = tx + 1;
+                }
+            }
+        }
+        if (peek32(sr_a) & SD_SR_RNE) != 0u32 {
+            set(buf, rx, peek32(dr_a) as u8);
+            rx = rx + 1;
+            if (rx as u32 & 0x3Fu32) == 0u32 { uart_rx_drain(); }
+        }
     }
     sd_spi_xfer(0xFFu8);  // CRC hi
     sd_spi_xfer(0xFFu8);  // CRC lo

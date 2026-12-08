@@ -1,16 +1,15 @@
-// sdprobe.tc — RP2350 bit-bang SD card bring-up probe (2026-05-21 board).
+// sdprobe.tc — RP2350 hardware SPI0 SD card bring-up probe (2026-05-21 board).
 //
 // Drives the same CMD0 → CMD8 → ACMD41 → CMD58 → CMD17 sequence the
 // production block_sd.tc uses, but with extra diagnostic prints at
 // each step so we can localise where bring-up dies on a freshly-wired
-// board. Bit-bang because the new board's SD signal labels do not
-// match RP2350 SPI0 funcsel pin order (see docs/pico2_hardware.md).
+// board. Uses hardware SPI0 on GP34-36 + manual SIO CS on GP37.
 //
-// Wiring:
-//   GP34 → MISO   (input, IE + PUE)
-//   GP35 → CS     (manual SIO output, idle high)
-//   GP36 → SCK    (output, idle low — SPI mode 0)
-//   GP37 → MOSI   (output)
+// Wiring (Option A — jumper-wired to match RP2350 SPI0 funcsel):
+//   GP34 (silk I) → SD CLK  (SPI0 SCK, funcsel 1)
+//   GP35 (silk S) → SD SDI  (SPI0 TX,  funcsel 1, MOSI)
+//   GP36 (silk C) → SD SDO  (SPI0 RX,  funcsel 1, MISO, IE + PUE)
+//   GP37 (silk O) → SD SCS  (manual SIO CS output, funcsel 5, idle high)
 //   3V3  → module 3V3 (or 5V → module 5V)
 //   GND  → GND
 //
@@ -26,10 +25,24 @@
 import "../../lib/libtc/libtc.tc";
 
 // ----- MMIO -----
+const RESETS_CLR:     u32 = 0x40023000u32;
+const RESETS_DONE:    u32 = 0x40020008u32;
 const IO_BANK0_BASE:  u32 = 0x40028000u32;
-const PADS_BANK0_CLR: u32 = 0x4003B000u32;
 const PADS_BANK0_SET: u32 = 0x4003A000u32;
+const PADS_BANK0_CLR: u32 = 0x4003B000u32;
 const SIO_BASE:       u32 = 0xD0000000u32;
+const SPI0_BASE:      u32 = 0x40080000u32;
+const RESETS_SPI0:    u32 = 0x00040000u32;  // RP2350 RESETS bit 18 = SPI0
+
+// PL022 SPI0 register offsets & status bits.
+const SSPCR0:   u32 = 0x00u32;
+const SSPCR1:   u32 = 0x04u32;
+const SSPDR:    u32 = 0x08u32;
+const SSPSR:    u32 = 0x0Cu32;
+const SSPCPSR:  u32 = 0x10u32;
+const SR_TNF:   u32 = 0x02u32;
+const SR_RNE:   u32 = 0x04u32;
+const SR_BSY:   u32 = 0x10u32;
 
 // High-GPIO SIO offsets (GP32-47).
 const HI_IN:      u32 = 0x008u32;
@@ -38,26 +51,20 @@ const HI_OUT_CLR: u32 = 0x024u32;
 const HI_OE_SET:  u32 = 0x03Cu32;
 
 // Per-GPIO masks (n - 32).
-const MISO_MASK: u32 = 0x04u32;   // GP34
-const CS_MASK:   u32 = 0x08u32;   // GP35
-const SCK_MASK:  u32 = 0x10u32;   // GP36
-const MOSI_MASK: u32 = 0x20u32;   // GP37
+const MISO_MASK: u32 = 0x10u32;   // GP36
+const CS_MASK:   u32 = 0x20u32;   // GP37
 
-// IO_BANK0 GPIO_CTRL offsets.
-const CTRL_MISO: u32 = 0x114u32;  // GP34
-const CTRL_CS:   u32 = 0x11Cu32;  // GP35
-const CTRL_SCK:  u32 = 0x124u32;  // GP36
-const CTRL_MOSI: u32 = 0x12Cu32;  // GP37
+// IO_BANK0 GPIO_CTRL offsets (= 4 + 8*n).
+const CTRL_SCK:  u32 = 0x114u32;  // GP34 (SPI0 SCK)
+const CTRL_MOSI: u32 = 0x11Cu32;  // GP35 (SPI0 TX)
+const CTRL_MISO: u32 = 0x124u32;  // GP36 (SPI0 RX)
+const CTRL_CS:   u32 = 0x12Cu32;  // GP37 (SIO CS)
 
-// PADS_BANK0 offsets.
-const PAD_MISO: u32 = 0x08Cu32;
-const PAD_CS:   u32 = 0x090u32;
-const PAD_SCK:  u32 = 0x094u32;
-const PAD_MOSI: u32 = 0x098u32;
-
-// Bit-bang clock half-period. During init we need 100-400 kHz; after
-// init, faster is fine. Caller flips g_clk_delay.
-var g_clk_delay: i32 = 80;   // ~init speed
+// PADS_BANK0 offsets (= 4 + 4*n).
+const PAD_SCK:   u32 = 0x08Cu32;  // GP34
+const PAD_MOSI:  u32 = 0x090u32;  // GP35
+const PAD_MISO:  u32 = 0x094u32;  // GP36
+const PAD_CS:    u32 = 0x098u32;  // GP37
 
 // ----- helpers -----
 
@@ -83,37 +90,16 @@ fn print_u32hex(v: u32) -> void {
     return;
 }
 
-fn clk_delay() -> void {
-    var i: i32 = 0;
-    while i < g_clk_delay { i = i + 1; }
-    return;
-}
-
-fn sck_high() -> void { poke32(SIO_BASE + HI_OUT_SET, SCK_MASK); return; }
-fn sck_low()  -> void { poke32(SIO_BASE + HI_OUT_CLR, SCK_MASK); return; }
-fn mosi_high() -> void { poke32(SIO_BASE + HI_OUT_SET, MOSI_MASK); return; }
-fn mosi_low()  -> void { poke32(SIO_BASE + HI_OUT_CLR, MOSI_MASK); return; }
 fn cs_low()  -> void { poke32(SIO_BASE + HI_OUT_CLR, CS_MASK); return; }
 fn cs_high() -> void { poke32(SIO_BASE + HI_OUT_SET, CS_MASK); return; }
 fn miso_read() -> u32 { return peek32(SIO_BASE + HI_IN) & MISO_MASK; }
 
-// Bit-bang one byte MSB-first, SPI mode 0.
+// Exchange one byte over hardware SPI0 (PL022), SPI mode 0.
 fn spi_xfer(b: u8) -> u8 {
-    var out: u32 = b as u32;
-    var rx: u32 = 0u32;
-    var i: i32 = 0;
-    while i < 8 {
-        if (out & 0x80u32) == 0u32 { mosi_low(); } else { mosi_high(); }
-        out = out << 1u32;
-        clk_delay();
-        sck_high();
-        rx = rx << 1u32;
-        if miso_read() != 0u32 { rx = rx | 1u32; }
-        clk_delay();
-        sck_low();
-        i = i + 1;
-    }
-    return (rx & 0xFFu32) as u8;
+    while (peek32(SPI0_BASE + SSPSR) & SR_TNF) == 0u32 { }
+    poke32(SPI0_BASE + SSPDR, b as u32);
+    while (peek32(SPI0_BASE + SSPSR) & SR_RNE) == 0u32 { }
+    return peek32(SPI0_BASE + SSPDR) as u8;
 }
 
 fn cs_high_clk() -> void {
@@ -148,31 +134,43 @@ fn busy_spin(n: i32) -> void {
 }
 
 fn main() -> i32 {
-    puts("\n=== sdprobe v4 (bit-bang, GP34-37): SD bring-up ===\n");
+    puts("\n=== sdprobe v5 (HW SPI0, GP34-37): SD bring-up ===\n");
 
-    // 1. Idle outputs: CS + MOSI high, SCK low.
-    poke32(SIO_BASE + HI_OUT_SET, CS_MASK | MOSI_MASK);
-    poke32(SIO_BASE + HI_OUT_CLR, SCK_MASK);
+    // 1. Take SPI0 out of reset.
+    poke32(RESETS_CLR, RESETS_SPI0);
+    while (peek32(RESETS_DONE) & RESETS_SPI0) == 0u32 { }
 
-    // 2. Funcsel = 5 (SIOB_PROC) on all four pins.
-    poke32(IO_BANK0_BASE + CTRL_MISO, 5u32);
+    // 2. Pre-drive CS (GP37) high before enabling OE.
+    poke32(SIO_BASE + HI_OUT_SET, CS_MASK);
+
+    // 3. Funcsel: GP34/35/36 = 1 (SPI0), GP37 = 5 (SIOB_PROC manual CS).
+    poke32(IO_BANK0_BASE + CTRL_SCK,  1u32);
+    poke32(IO_BANK0_BASE + CTRL_MOSI, 1u32);
+    poke32(IO_BANK0_BASE + CTRL_MISO, 1u32);
     poke32(IO_BANK0_BASE + CTRL_CS,   5u32);
-    poke32(IO_BANK0_BASE + CTRL_SCK,  5u32);
-    poke32(IO_BANK0_BASE + CTRL_MOSI, 5u32);
 
-    // 3. Pads: clear ISO + PDE on all four (PDE resets to 1 — both
+    // 4. Pads: clear ISO + PDE on all four (PDE resets to 1 — both
     //    pulls would conflict if PUE were just set on top). Then
-    //    set IE + PUE on MISO so the line idles high when undriven.
-    poke32(PADS_BANK0_CLR + PAD_MISO, 0x104u32);   // ISO | PDE
-    poke32(PADS_BANK0_CLR + PAD_CS,   0x104u32);
-    poke32(PADS_BANK0_CLR + PAD_SCK,  0x104u32);
+    //    set IE + PUE on MISO (GP36) so the line idles high when undriven.
+    poke32(PADS_BANK0_CLR + PAD_SCK,  0x104u32);   // ISO | PDE
     poke32(PADS_BANK0_CLR + PAD_MOSI, 0x104u32);
+    poke32(PADS_BANK0_CLR + PAD_MISO, 0x104u32);
+    poke32(PADS_BANK0_CLR + PAD_CS,   0x104u32);
     poke32(PADS_BANK0_SET + PAD_MISO, 0x48u32);    // IE | PUE
 
-    // 4. OE: CS / SCK / MOSI as outputs.
-    poke32(SIO_BASE + HI_OE_SET, CS_MASK | SCK_MASK | MOSI_MASK);
+    // 5. OE: CS (GP37) as SIO output.
+    poke32(SIO_BASE + HI_OE_SET, CS_MASK);
 
-    // 5. Sanity probe — let MISO float for a moment, then read.
+    // 6. SPI0 @ 400 kHz init clock (clk_peri = 12 MHz / 30), 8-bit mode 0.
+    poke32(SPI0_BASE + SSPCR1,  0u32);
+    poke32(SPI0_BASE + SSPCPSR, 30u32);
+    poke32(SPI0_BASE + SSPCR0,  0x07u32);
+    poke32(SPI0_BASE + SSPCR1,  0x02u32);
+    while (peek32(SPI0_BASE + SSPSR) & SR_RNE) != 0u32 {
+        var drop: u32 = peek32(SPI0_BASE + SSPDR);
+    }
+
+    // 7. Sanity probe — let MISO float for a moment, then read.
     //    With PUE on, no card / disconnected wiring should read HIGH.
     //    Card present + responding should also read HIGH at this point
     //    (cards leave DO high until CMD0). Reads LOW only if the line
@@ -183,10 +181,7 @@ fn main() -> i32 {
     if miso0 != 0u32 { puts("HIGH (good)\n"); }
     else             { puts("LOW (no pull-up? short to GND? check wiring/power)\n"); }
 
-    // 6. 80 init clocks with CS=H, MOSI=H. Bit-bang clock rate is set
-    //    by g_clk_delay; the default 80-iter delay puts each SCK
-    //    half-period around a few microseconds — well within the
-    //    100-400 kHz SD spec window even with TC overhead.
+    // 8. 80 init clocks with CS=H at 400 kHz.
     cs_high();
     var ic: i32 = 0;
     while ic < 10 { spi_xfer(0xFFu8); ic = ic + 1; }
@@ -312,11 +307,12 @@ fn main() -> i32 {
         if sdhc == 1 { puts(" (SDHC)\n"); } else { puts(" (SDSC)\n"); }
     }
 
-    // 11. Bump clock for the data phase. With g_clk_delay=0 the bit-
-    //     bang loop runs as fast as TC can drive it — still under the
-    //     25 MHz SD spec post-init ceiling because of TC overhead.
-    g_clk_delay = 0;
-    puts("clock bumped to bit-bang max\n");
+    // 11. Bump SPI0 clock to 6 MHz (clk_peri 12 MHz / CPSR=2).
+    while (peek32(SPI0_BASE + SSPSR) & SR_BSY) != 0u32 { }
+    poke32(SPI0_BASE + SSPCR1,  0u32);
+    poke32(SPI0_BASE + SSPCPSR, 2u32);
+    poke32(SPI0_BASE + SSPCR1,  0x02u32);
+    puts("clock bumped to SPI0 6 MHz\n");
 
     // 12. CMD17: read LBA 0.
     var r17: u8 = send_cmd(17, 0u32, 0xFFu8);

@@ -81,11 +81,12 @@ UART は **クロス接続** (TX → RX) になることに注意。Debug Probe 
 ### GPIO 割り当て一覧 (2026-05-21 新基板)
 
 2026-05-21 の新基板 (48-GPIO 版 RP2350B、QFN-80) で全 48 ピンを使い
-切る構成に再設計した。**SPI0 / SPI1 のハードウェア関数順と物理配線
-の順序が一致しないため、SD と LCD は bit-bang SPI で駆動**する
-(`kernel/platform/pico2/block_sd.tc` と `kernel/platform/pico2/display_ili9488.tc` 参照)。RTC は
-GP32/33 に I2C0 のハードウェア関数がそのまま出ているのでハードウェア
-I2C0 を使う。
+切る構成に再設計した。**SD はジャンパ配線を入れ替えてハードウェア SPI0
+(`GP34=SCK / GP35=MOSI / GP36=MISO / GP37=CS`) で駆動**する
+(`kernel/platform/pico2/block_sd.tc`)。LCD は SPI1 のハードウェア関数順と
+物理配線の順序が一致しないため bit-bang SPI で駆動する
+(`kernel/platform/pico2/display_ili9488.tc`)。RTC は bit-bang I²C
+(`kernel/platform/pico2/rtc_ds3231.tc`)。
 
 | GPIO | 用途 | ブロック / 駆動 | 状態 |
 |---|---|---|---|
@@ -123,10 +124,10 @@ I2C0 を使う。
 | GP31 | UART0 RX | UART0 funcsel 11 | 実装済み |
 | GP32 | RTC SDA | SIO bit-bang I²C | 実機検証済 (2026-05-24) |
 | GP33 | RTC SCL | SIO bit-bang I²C | 実機検証済 (2026-05-24) |
-| GP34 | SD MISO | SIO bit-bang | 実機検証済 (2026-05-22) |
-| GP35 | SD CS | SIO 出力 (手動 CS) | 実機検証済 (2026-05-22) |
-| GP36 | SD SCK | SIO bit-bang | 実機検証済 (2026-05-22) |
-| GP37 | SD MOSI | SIO bit-bang | 実機検証済 (2026-05-22) |
+| GP34 | SD SCK (基板シルク `I` → SD `CLK`) | SPI0 SCK (funcsel 1) | HW SPI0 化 (2026-12-08) |
+| GP35 | SD MOSI (基板シルク `S` → SD `SDI`) | SPI0 TX (funcsel 1) | HW SPI0 化 (2026-12-08) |
+| GP36 | SD MISO (基板シルク `C` → SD `SDO`) | SPI0 RX (funcsel 1) | HW SPI0 化 (2026-12-08) |
+| GP37 | SD CS (基板シルク `O` → SD `SCS`) | SIO 出力 (手動 CS, funcsel 5) | HW SPI0 化 (2026-12-08) |
 | GP38 | LCD DC | SIO 出力 | 実機検証済 (2026-05-23) |
 | GP39 | LCD CS | SIO 出力 (手動 CS) | 実機検証済 (2026-05-23) |
 | GP40 | LCD SCK | SIO bit-bang | 実機検証済 (2026-05-23) |
@@ -138,11 +139,13 @@ I2C0 を使う。
 | GP46 | — | 未使用 | — |
 | GP47 | — | 未使用 | — |
 
-- **SD カード = bit-bang SPI** (GP34-37)、**LCD = bit-bang SPI**
-  (GP40-43)。RP2350 の SPI0/SPI1 funcsel 1 ピン順 (SCLK/TX/RX/SS_N)
-  が基板の物理ラベル (MISO/CS/SCK/MOSI) と一致しないため、ハードウェア
-  ペリフェラルを使わず SIO で軟件駆動する。SD は ~1-2 MB/s 程度、
-  LCD は書き込み専用なので速度低下が体感に出にくい。
+- **SD カード = ハードウェア SPI0** (GP34-37、2026-12-08 に bit-bang から
+  切替)。基板上の 4 ピンヘッダのシルク (`C=GP36 / I=GP34 / O=GP37 / S=GP35`)
+  は元々 bit-bang 用の並びだったが、ジャンパ配線を
+  `I(GP34)→CLK / S(GP35)→SDI / C(GP36)→SDO / O(GP37)→SCS`
+  に繋ぎ替えることで PL022 SPI0 (6 MHz + 8-byte FIFO パイプライン) を
+  直接使えるようにした。**LCD = bit-bang SPI** (GP40-43)。RP2350 の
+  SPI1 funcsel 1 ピン順が基板の物理配線と一致しないため SIO で軟件駆動する。
 - **RTC は外付け DS3231** (GP32/33、アドレス 0x68)。
   `kernel/platform/pico2/rtc_ds3231.tc` が **bit-bang I²C** (~100 kHz) で
   DS3231 の BCD カレンダーレジスタを読み書きし `/dev/rtc` を駆動する。
@@ -176,19 +179,29 @@ I2C0 を使う。
   実機検証済 (2026-05-22〜24 + touch 2026-07)。スピーカーのドライバは
   未実装。
 
-### SD カード (bit-bang SPI、実装 2026-04-29 / CMD25 化 2026-07-05)
+### SD カード (ハードウェア SPI0、2026-12-08 更新 / CMD25 化 2026-07-05)
 
-実装は `kernel/platform/pico2/block_sd.tc` (CMD0/CMD8/ACMD41/CMD58 init +
-CMD17 read + **CMD25 multi-block write**) + `kernel/src/fatfs.tc`
-(MBR / superfloppy 対応 FAT32) で完成。`/sd/<path>` で OS から
-読み書き可能。`kernel/tests/test_pico2_sd.sh` が永続性を検証。
+実装は `kernel/platform/pico2/block_sd.tc` (PL022 SPI0 @ 400 kHz init →
+6 MHz data、CMD0/CMD8/ACMD41/CMD59/CMD58 init + CMD17 read + **CMD25
+multi-block write**、512 B 転送は 4 byte in-flight FIFO パイプライン) +
+`kernel/src/fatfs.tc` (MBR / superfloppy 対応 FAT32) で完成。`/sd/<path>`
+で OS から読み書き可能。`kernel/tests/test_pico2_sd.sh` が永続性を検証。
+
+2026-05-21 基板ヘッダ (`C I O S`) から SD モジュール (`CLK / SDI / SDO / SCS`) への結線:
+
+| 基板シルク | RP2350 GPIO | 機能 | SD モジュール側 |
+|---|---|---|---|
+| `I` | GP34 | SPI0 SCK (`funcsel=1`) | `CLK` |
+| `S` | GP35 | SPI0 TX (`funcsel=1`) | `SDI` (MOSI) |
+| `C` | GP36 | SPI0 RX (`funcsel=1`, IE+PUE) | `SDO` (MISO) |
+| `O` | GP37 | SIO 出力 (`funcsel=5`, 手動 CS) | `SCS` (CS) |
 
 書き込みは CMD25 バースト: 連続セクタの `fat_block_write` は CS を
 保持したまま同一バーストに追記し、`fat_block_read` / `fat_block_sync`
 (vfs の write 系出口が毎回呼ぶ) で確定する。per-syscall の durability
 は CMD24 時代と同じ。
 
-実測スループット (2026-07-05、`cp /bin/vi /sd/` 81 KB、150 MHz):
+参考 — bit-bang 時代の実測スループット (2026-07-05、`cp /bin/vi /sd/` 81 KB、150 MHz):
 
 | 経路 | CMD24 + wrapper 呼び出し | CMD25 + inline xfer | 倍率 |
 |---|---:|---:|---:|
@@ -196,12 +209,7 @@ CMD17 read + **CMD25 multi-block write**) + `kernel/src/fatfs.tc`
 | write (2 回目) | 21.1 KB/s | 31.6 KB/s | 1.50× |
 | read | 34.2 KB/s | 49.0 KB/s | 1.43× |
 
-sd_spi_xfer の bit ループも wrapper 関数呼び出し (1 pin 操作 ~25
-命令) を peek32/poke32 直呼び (bc2asm が inline 展開) に書き換えて
-ある。残りのボトルネックは per-byte の関数呼び出し + eval-stack
-codegen のオーバーヘッドで、これ以上は asm 化か PIO (GPIOBASE 問題
-#37 が塞ぐ) が必要。詳細は `docs/solved.md` の K7 エントリと
-improvements_2026_07.md §2-1。
+(HW SPI0 + FIFO パイプライン化後の実測は未計測。6 MHz で理論 750 KB/s。)
 
 ### SD カード フォーマット注意
 
